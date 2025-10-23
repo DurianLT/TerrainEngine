@@ -1,6 +1,7 @@
 {
   "name": "terrain-engine",
   "version-string": "0.1.0",
+  "builtin-baseline": "3afb9a39a01b3b5c008651675ea15a69f8f299ec",
   "dependencies": [
     "glfw3",
     "glad",

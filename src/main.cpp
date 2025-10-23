@@ -8,10 +8,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <memory>
 #include <string>
 #include <vector>
 
-#include "stb_easy_font.h" 
+#include "stb_easy_font.h"
+#include "voxel_terrain.h"
 
 struct stb_easy_font_vertex { float x, y, z; unsigned char c; unsigned char pad[3]; };
 
@@ -227,6 +229,11 @@ static float kAxis[] = {
 };
 
 static GLuint gAxisVAO = 0, gAxisVBO = 0, gProg = 0, gLocMVP = -1;
+static GLuint gVoxelVAO = 0, gVoxelVBO = 0;
+static GLsizei gVoxelVertexCount = 0;
+static std::size_t gVoxelVisibleFaces = 0;
+static std::size_t gVoxelSolidCount = 0;
+static std::unique_ptr<VoxelChunk> gDemoChunk;
 
 static void initAxis() {
     glGenVertexArrays(1, &gAxisVAO);
@@ -242,6 +249,33 @@ static void initAxis() {
 
     gProg = createProgram(kVS, kFS);
     gLocMVP = glGetUniformLocation(gProg, "uMVP");
+}
+
+static void initVoxelDemo() {
+    gDemoChunk = std::make_unique<VoxelChunk>(createDemoChunk());
+    VoxelMesh mesh = buildVoxelMesh(*gDemoChunk, defaultChunkOrigin(*gDemoChunk));
+
+    gVoxelVertexCount = static_cast<GLsizei>(mesh.vertexCount);
+    gVoxelVisibleFaces = mesh.faceCount;
+    gVoxelSolidCount = mesh.solidVoxelCount;
+
+    glGenVertexArrays(1, &gVoxelVAO);
+    glGenBuffers(1, &gVoxelVBO);
+    glBindVertexArray(gVoxelVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, gVoxelVBO);
+
+    GLsizeiptr bufferSize = static_cast<GLsizeiptr>(mesh.vertexData.size() * sizeof(float));
+    glBufferData(GL_ARRAY_BUFFER, bufferSize,
+                 mesh.vertexData.empty() ? nullptr : mesh.vertexData.data(),
+                 GL_STATIC_DRAW);
+
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)(sizeof(float) * 3));
+
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
 // -------------------- GLFW 回调 --------------------
@@ -331,6 +365,8 @@ int main() {
 
     initHUD();
 
+    initVoxelDemo();
+
     gLastTime = glfwGetTime();
 
     // 主循环
@@ -363,25 +399,37 @@ int main() {
         glUseProgram(gProg);
         glUniformMatrix4fv(gLocMVP, 1, GL_FALSE, &MVP[0][0]);
 
+        if (gVoxelVAO != 0 && gVoxelVertexCount > 0) {
+            glBindVertexArray(gVoxelVAO);
+            glDrawArrays(GL_TRIANGLES, 0, gVoxelVertexCount);
+            glBindVertexArray(0);
+        }
+
         glBindVertexArray(gAxisVAO);
         glDrawArrays(GL_LINES, 0, 6); // 三条轴，一共 6 顶点
         glBindVertexArray(0);
 
         // --- HUD 文本 ---
-        char line1[128], line2[128];
+        char line1[128], line2[128], line3[128];
         float fps = (gDeltaTime > 0.0f) ? (1.0f / gDeltaTime) : 0.0f;
         snprintf(line1, sizeof(line1), "FPS: %.1f   dt: %.3f ms", fps, gDeltaTime * 1000.0f);
         snprintf(line2, sizeof(line2), "Cam Pos: (%.2f, %.2f, %.2f)  Yaw: %.1f  Pitch: %.1f",
             gCam.position.x, gCam.position.y, gCam.position.z, gCam.yaw, gCam.pitch);
+        snprintf(line3, sizeof(line3), "Voxel Mesh: %zu solids  %zu faces  %zu verts",
+            gVoxelSolidCount, gVoxelVisibleFaces, static_cast<std::size_t>(gVoxelVertexCount));
 
-        // 在屏幕左上角画两行
+        // 在屏幕左上角画几行
         drawText(10.0f, 10.0f, line1, (float)gWinWidth, (float)gWinHeight);
         drawText(10.0f, 28.0f, line2, (float)gWinWidth, (float)gWinHeight);
+        drawText(10.0f, 46.0f, line3, (float)gWinWidth, (float)gWinHeight);
 
         glfwSwapBuffers(window);
     }
 
     // 清理
+    glDeleteVertexArrays(1, &gVoxelVAO);
+    glDeleteBuffers(1, &gVoxelVBO);
+    gDemoChunk.reset();
     glDeleteProgram(gProg);
     glDeleteVertexArrays(1, &gAxisVAO);
     glDeleteBuffers(1, &gAxisVBO);
