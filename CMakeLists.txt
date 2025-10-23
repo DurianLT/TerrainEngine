@@ -16,7 +16,16 @@ find_package(glm CONFIG REQUIRED)
 
 add_executable(terrain_step2
   src/main.cpp
- "external/stb_easy_font.h" "src/stb_easy_font.h")
+  src/voxel_terrain.cpp
+  external/stb_easy_font.h
+  src/stb_easy_font.h
+)
+
+target_sources(terrain_step2
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/voxel_terrain.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/stb_easy_font.h
+)
 
 # Windows 下 OpenGL 库名为 opengl32
 if (WIN32)
