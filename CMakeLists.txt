@@ -19,7 +19,7 @@ add_executable(terrain_step2
   src/voxel_terrain.cpp
   external/stb_easy_font.h
   src/stb_easy_font.h
-)
+  "src/iso_terrain_fast.h" "src/iso_terrain_fast.cpp")
 
 target_sources(terrain_step2
   PRIVATE

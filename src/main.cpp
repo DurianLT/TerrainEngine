@@ -1,4 +1,4 @@
-// 最小可运行：GLFW + GLAD + OpenGL 4.5 Core + FPS相机 + 参考坐标轴 + HUD
+// 最小可运行：GLFW + GLAD + OpenGL 4.5 Core + FPS相机 + 参考坐标轴 + HUD + 异步等值面网格
 // Controls: W/A/S/D 平移，Space/Ctrl 上下，按住右键 + 鼠标移动 旋转视角，Esc 退出
 
 #include <glad/glad.h>
@@ -13,15 +13,11 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <thread>
+#include <atomic>
 
 #include "stb_easy_font.h"
-
-// === 如果你已经有 voxel_terrain，请保持为 1；否则改为 0 暂时禁用 ===
-#define ENABLE_VOXEL 1
-
-#if ENABLE_VOXEL
-#include "voxel_terrain.h"
-#endif
+#include "iso_terrain_fast.h"   // 等值面（Surface Nets）快速版
 
 // -------------------- 简单 FPS 相机 --------------------
 struct Camera {
@@ -44,7 +40,7 @@ struct Camera {
         return glm::lookAt(position, position + front, glm::vec3(0, 1, 0));
     }
     glm::mat4 getProj(float aspect) const {
-        return glm::perspective(glm::radians(fov), aspect, 0.1f, 200.0f);
+        return glm::perspective(glm::radians(fov), aspect, 0.1f, 400.0f);
     }
 };
 
@@ -147,13 +143,25 @@ static void initHUD() {
 static void drawText(float x, float y, const char* text, float screenW, float screenH) {
     if (!text || !*text) return;
 
-    // 生成 2D 文本顶点（屏幕像素坐标）
+    // stb_easy_font 输出四边形，Core Profile 无 QUADS，这里转为三角形
+    static std::vector<stb_easy_font_vertex> vtx;
+    vtx.clear();
+    vtx.reserve(4096);
+
     char buffer[4096];
     int quads = stb_easy_font_print(x, y, (char*)text, nullptr, buffer, sizeof(buffer));
-    // 每个四边形 4 顶点（stb_easy_font 顶点是 3D，z=0）
-    int vertCount = quads * 4;
+    auto* q = reinterpret_cast<stb_easy_font_vertex*>(buffer);
 
-    // 建立正交投影：像素 -> NDC
+    for (int i = 0; i < quads; ++i) {
+        stb_easy_font_vertex v0 = q[i * 4 + 0];
+        stb_easy_font_vertex v1 = q[i * 4 + 1];
+        stb_easy_font_vertex v2 = q[i * 4 + 2];
+        stb_easy_font_vertex v3 = q[i * 4 + 3];
+        vtx.push_back(v0); vtx.push_back(v1); vtx.push_back(v2);
+        vtx.push_back(v0); vtx.push_back(v2); vtx.push_back(v3);
+    }
+    int vertCount = (int)vtx.size();
+
     glm::mat4 P = glm::ortho(0.0f, screenW, screenH, 0.0f, -1.0f, 1.0f);
 
     glUseProgram(gHudProg);
@@ -161,20 +169,20 @@ static void drawText(float x, float y, const char* text, float screenW, float sc
 
     glBindVertexArray(gHudVAO);
     glBindBuffer(GL_ARRAY_BUFFER, gHudVBO);
-    glBufferData(GL_ARRAY_BUFFER, vertCount * sizeof(stb_easy_font_vertex), buffer, GL_DYNAMIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, vertCount * sizeof(stb_easy_font_vertex), vtx.data(), GL_DYNAMIC_DRAW);
 
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(stb_easy_font_vertex), (void*)0);
 
     glDisable(GL_DEPTH_TEST);
-    glDrawArrays(GL_QUADS, 0, vertCount);
+    glDrawArrays(GL_TRIANGLES, 0, vertCount);
     glEnable(GL_DEPTH_TEST);
 
     glBindVertexArray(0);
     glUseProgram(0);
 }
 
-// -------------------- 坐标轴/体素 Mesh 资源 --------------------
+// -------------------- 坐标轴 & 地形 Mesh 资源 --------------------
 static float kAxis[] = {
     // pos                 // color
      0.f, 0.f, 0.f,       1.f, 0.f, 0.f,
@@ -189,11 +197,17 @@ static float kAxis[] = {
 
 static GLuint gAxisVAO = 0, gAxisVBO = 0, gProg = 0, gLocMVP = -1;
 
-static GLuint gVoxelVAO = 0, gVoxelVBO = 0;
-static GLsizei gVoxelVertexCount = 0;
-static std::size_t gVoxelVisibleFaces = 0;
-static std::size_t gVoxelSolidCount = 0;
-static std::unique_ptr<VoxelChunk> gDemoChunk;
+static GLuint gTerrainVAO = 0, gTerrainVBO = 0;
+static GLsizei gTerrainVertexCount = 0;
+static std::size_t gTerrainFaceCount = 0;
+
+// 异步生成网格的状态
+static std::thread gMeshThread;
+static std::atomic<bool> gMeshDone{ false };
+static std::atomic<bool> gMeshFailed{ false };
+static bool gMeshReady = false;
+static std::string gMeshErr;
+static std::vector<float> gStagingMesh; // 后台线程产出
 
 static void initAxis() {
     glGenVertexArrays(1, &gAxisVAO);
@@ -211,34 +225,43 @@ static void initAxis() {
     gLocMVP = glGetUniformLocation(gProg, "uMVP");
 }
 
-#if ENABLE_VOXEL
-static void initVoxelDemo() {
-    gDemoChunk = std::make_unique<VoxelChunk>(createDemoChunk());
-    VoxelMesh mesh = buildVoxelMesh(*gDemoChunk, defaultChunkOrigin(*gDemoChunk));
+// 启动后台网格生成
+static void startIsoTerrainJob() {
+    gMeshDone = false; gMeshFailed = false; gMeshReady = false; gMeshErr.clear();
+    if (gMeshThread.joinable()) gMeshThread.join();
 
-    gVoxelVertexCount = static_cast<GLsizei>(mesh.vertexCount);
-    gVoxelVisibleFaces = mesh.faceCount;
-    gVoxelSolidCount = mesh.solidVoxelCount;
+    gMeshThread = std::thread([]() {
+        try {
+            IsoParams P;
+            // 先用较小分辨率，确认不卡后可以逐步调大
+            P.nx = 80; P.ny = 48; P.nz = 80;
+            P.cell = 0.6f;
+            P.baseHeight = 16.0f;
+            P.mountainAmp = 12.0f;
+            P.cavesAmp = 0.70f;
+            P.terraces = 0.35f;
 
-    glGenVertexArrays(1, &gVoxelVAO);
-    glGenBuffers(1, &gVoxelVBO);
-    glBindVertexArray(gVoxelVAO);
-    glBindBuffer(GL_ARRAY_BUFFER, gVoxelVBO);
+            IsoMesh mesh = buildIsoSurfaceFast(P);
+            gTerrainFaceCount = mesh.faceCount;
 
-    GLsizeiptr bufferSize = static_cast<GLsizeiptr>(mesh.vertexData.size() * sizeof(float));
-    glBufferData(GL_ARRAY_BUFFER, bufferSize,
-        mesh.vertexData.empty() ? nullptr : mesh.vertexData.data(),
-        GL_STATIC_DRAW);
-
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)(sizeof(float) * 3));
-
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+            gStagingMesh.swap(mesh.vertexData);
+            gTerrainVertexCount = static_cast<GLsizei>(mesh.vertexCount);
+        }
+        catch (const std::exception& e) {
+            gMeshFailed = true;
+            gMeshErr = e.what();
+        }
+        gMeshDone = true;
+        });
 }
-#endif
+
+static void initIsoTerrainAsync() {
+    glGenVertexArrays(1, &gTerrainVAO);
+    glGenBuffers(1, &gTerrainVBO);
+    gTerrainVertexCount = 0;
+    gMeshReady = false;
+    startIsoTerrainJob();
+}
 
 // -------------------- 回调与输入 --------------------
 static void framebuffer_size_callback(GLFWwindow*, int w, int h) {
@@ -292,17 +315,16 @@ int main() {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-
 #if defined(__APPLE__)
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
 #endif
 
-    GLFWwindow* window = glfwCreateWindow(gWinWidth, gWinHeight, "Terrain Engine - Minimal", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(gWinWidth, gWinHeight, "Terrain Engine - Isosurface (Async)", nullptr, nullptr);
     if (!window) { glfwTerminate(); return -1; }
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
 
-    // 正确的 GLAD 初始化方式（vcpkg 的 GLAD）
+    // GLAD（vcpkg 版）
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
         fprintf(stderr, "Failed to initialize GLAD via glfwGetProcAddress\n");
         glfwDestroyWindow(window);
@@ -320,9 +342,7 @@ int main() {
     // 资源
     initAxis();
     initHUD();
-#if ENABLE_VOXEL
-    initVoxelDemo();
-#endif
+    initIsoTerrainAsync();
 
     gLastTime = glfwGetTime();
 
@@ -337,6 +357,32 @@ int main() {
         glfwPollEvents();
         processCameraInput(window, gDeltaTime);
 
+        // 检查后台任务是否完成，完成则一次性上传 VBO（非阻塞）
+        if (!gMeshReady && gMeshDone.load()) {
+            if (gMeshFailed) {
+                fprintf(stderr, "Meshing failed: %s\n", gMeshErr.c_str());
+                gMeshReady = false; // 失败保持未就绪
+            }
+            else if (!gStagingMesh.empty() && gTerrainVAO && gTerrainVBO) {
+                glBindVertexArray(gTerrainVAO);
+                glBindBuffer(GL_ARRAY_BUFFER, gTerrainVBO);
+                glBufferData(GL_ARRAY_BUFFER,
+                    gStagingMesh.size() * sizeof(float),
+                    gStagingMesh.data(), GL_STATIC_DRAW);
+
+                glEnableVertexAttribArray(0); // position
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)0);
+                glEnableVertexAttribArray(1); // color
+                glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)(sizeof(float) * 3));
+
+                glBindVertexArray(0);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+                gMeshReady = true;
+                gStagingMesh.clear();
+                gStagingMesh.shrink_to_fit();
+            }
+        }
+
         glClearColor(0.08f, 0.10f, 0.12f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -350,29 +396,29 @@ int main() {
         glUseProgram(gProg);
         glUniformMatrix4fv(gLocMVP, 1, GL_FALSE, &MVP[0][0]);
 
-#if ENABLE_VOXEL
-        if (gVoxelVAO != 0 && gVoxelVertexCount > 0) {
-            glBindVertexArray(gVoxelVAO);
-            glDrawArrays(GL_TRIANGLES, 0, gVoxelVertexCount);
+        if (gMeshReady && gTerrainVAO && gTerrainVertexCount > 0) {
+            glBindVertexArray(gTerrainVAO);
+            glDrawArrays(GL_TRIANGLES, 0, gTerrainVertexCount);
             glBindVertexArray(0);
         }
-#endif
 
         glBindVertexArray(gAxisVAO);
         glDrawArrays(GL_LINES, 0, 6);
         glBindVertexArray(0);
 
-        char line1[128], line2[128], line3[128];
+        char line1[160], line2[160], line3[256];
         float fps = (gDeltaTime > 0.0f) ? (1.0f / gDeltaTime) : 0.0f;
         std::snprintf(line1, sizeof(line1), "FPS: %.1f   dt: %.3f ms", fps, gDeltaTime * 1000.0f);
         std::snprintf(line2, sizeof(line2), "Cam Pos: (%.2f, %.2f, %.2f)  Yaw: %.1f  Pitch: %.1f",
             gCam.position.x, gCam.position.y, gCam.position.z, gCam.yaw, gCam.pitch);
-#if ENABLE_VOXEL
-        std::snprintf(line3, sizeof(line3), "Voxel Mesh: %zu solids  %zu faces  %zu verts",
-            gVoxelSolidCount, gVoxelVisibleFaces, static_cast<std::size_t>(gVoxelVertexCount));
-#else
-        std::snprintf(line3, sizeof(line3), "Voxel Mesh: (disabled)");
-#endif
+        if (!gMeshReady) {
+            std::snprintf(line3, sizeof(line3), "Meshing... (non-blocking)%s",
+                gMeshFailed ? " [FAILED]" : "");
+        }
+        else {
+            std::snprintf(line3, sizeof(line3), "IsoSurface: %zu faces  %zu verts",
+                gTerrainFaceCount, static_cast<std::size_t>(gTerrainVertexCount));
+        }
 
         drawText(10.0f, 10.0f, line1, (float)gWinWidth, (float)gWinHeight);
         drawText(10.0f, 28.0f, line2, (float)gWinWidth, (float)gWinHeight);
@@ -382,11 +428,11 @@ int main() {
     }
 
     // 资源清理
-#if ENABLE_VOXEL
-    glDeleteVertexArrays(1, &gVoxelVAO);
-    glDeleteBuffers(1, &gVoxelVBO);
-    gDemoChunk.reset();
-#endif
+    if (gMeshThread.joinable()) gMeshThread.join();
+
+    glDeleteVertexArrays(1, &gTerrainVAO);
+    glDeleteBuffers(1, &gTerrainVBO);
+
     glDeleteProgram(gProg);
     glDeleteVertexArrays(1, &gAxisVAO);
     glDeleteBuffers(1, &gAxisVBO);
