@@ -1,5 +1,7 @@
-// 最小可运行：GLFW + GLAD + OpenGL 4.5 Core + FPS相机 + 参考坐标轴 + HUD + 异步等值面网格
-// Controls: W/A/S/D 平移，Space/Ctrl 上下，按住右键 + 鼠标移动 旋转视角，Esc 退出
+#include <cstdio>
+#include <string>
+#include <memory>
+#include <algorithm>
 
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
@@ -7,441 +9,267 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
-#include <cstdio>
-#include <cstdlib>
-#include <cmath>
-#include <string>
-#include <vector>
-#include <memory>
-#include <thread>
-#include <atomic>
+#include "terrain/field/multilayer_field.h"
+#include "terrain/field/tunnel_field.h"
 
-#include "stb_easy_font.h"
-#include "iso_terrain_fast.h"   // 等值面（Surface Nets）快速版
+#include "terrain/grid/grid_sampler.h"
+#include "terrain/grid/grid_log.h"
 
-// -------------------- 简单 FPS 相机 --------------------
-struct Camera {
-    glm::vec3 position{ 0.0f, 1.5f, 4.0f };
-    float yaw = -90.0f; // 朝 -Z
-    float pitch = 0.0f;
-    float fov = 60.0f;
-    float moveSpeed = 5.0f;
-    float mouseSens = 0.12f;
+#include "terrain/meshing/surface_nets_mesher.h"
+#include "terrain/meshing/meshing_log.h"
 
-    glm::vec3 getFront() const {
-        float cy = cosf(glm::radians(yaw));
-        float sy = sinf(glm::radians(yaw));
-        float cp = cosf(glm::radians(pitch));
-        float sp = sinf(glm::radians(pitch));
+#include "render/terrain_renderer.h"
+#include "render/mesh_gpu.h"
+
+
+// ------------------------ minimal camera ------------------------
+struct SimpleCam {
+    glm::vec3 pos{ -10.f, 8.f, -10.f };
+    float yaw = -135.f;
+    float pitch = -20.f;
+
+    glm::mat4 view() const {
+        float cy = cosf(glm::radians(yaw)), sy = sinf(glm::radians(yaw));
+        float cp = cosf(glm::radians(pitch)), sp = sinf(glm::radians(pitch));
+        glm::vec3 fwd = glm::normalize(glm::vec3(cy * cp, sp, sy * cp));
+        return glm::lookAt(pos, pos + fwd, glm::vec3(0, 1, 0));
+    }
+    glm::mat4 proj(float aspect) const {
+        return glm::perspective(glm::radians(60.0f), aspect, 0.05f, 500.0f);
+    }
+    glm::vec3 forward() const {
+        float cy = cosf(glm::radians(yaw)), sy = sinf(glm::radians(yaw));
+        float cp = cosf(glm::radians(pitch)), sp = sinf(glm::radians(pitch));
         return glm::normalize(glm::vec3(cy * cp, sp, sy * cp));
     }
-    glm::mat4 getView() const {
-        glm::vec3 front = getFront();
-        return glm::lookAt(position, position + front, glm::vec3(0, 1, 0));
-    }
-    glm::mat4 getProj(float aspect) const {
-        return glm::perspective(glm::radians(fov), aspect, 0.1f, 400.0f);
+    glm::vec3 right() const {
+        return glm::normalize(glm::cross(forward(), glm::vec3(0, 1, 0)));
     }
 };
 
-// -------------------- 全局状态 --------------------
-static int   gWinWidth = 1280, gWinHeight = 720;
-static bool  gRMB = false;
-static double gLastX = 0.0, gLastY = 0.0;
-static double gLastTime = 0.0;
-static float  gDeltaTime = 0.0f;
-static Camera gCam;
+static bool gRMB = false;
+static double gLastMX = 0, gLastMY = 0;
 
-// -------------------- 着色器工具 --------------------
-static GLuint createShader(GLenum type, const char* src) {
-    GLuint sh = glCreateShader(type);
-    glShaderSource(sh, 1, &src, nullptr);
-    glCompileShader(sh);
-    GLint ok = GL_FALSE;
-    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        GLint len = 0; glGetShaderiv(sh, GL_INFO_LOG_LENGTH, &len);
-        std::string log(len, '\0');
-        glGetShaderInfoLog(sh, len, nullptr, log.data());
-        fprintf(stderr, "Shader compile error: %s\n", log.c_str());
-        glDeleteShader(sh);
-        return 0;
-    }
-    return sh;
-}
-static GLuint createProgram(const char* vs, const char* fs) {
-    GLuint v = createShader(GL_VERTEX_SHADER, vs);
-    GLuint f = createShader(GL_FRAGMENT_SHADER, fs);
-    if (!v || !f) { glDeleteShader(v); glDeleteShader(f); return 0; }
-    GLuint p = glCreateProgram();
-    glAttachShader(p, v);
-    glAttachShader(p, f);
-    glLinkProgram(p);
-    glDeleteShader(v);
-    glDeleteShader(f);
-    GLint ok = GL_FALSE;
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        GLint len = 0; glGetProgramiv(p, GL_INFO_LOG_LENGTH, &len);
-        std::string log(len, '\0');
-        glGetProgramInfoLog(p, len, nullptr, log.data());
-        fprintf(stderr, "Program link error: %s\n", log.c_str());
-        glDeleteProgram(p);
-        return 0;
-    }
-    return p;
+static void cursorPosCB(GLFWwindow* w, double x, double y) {
+    if (!gRMB) { gLastMX = x; gLastMY = y; return; }
+    double dx = x - gLastMX;
+    double dy = y - gLastMY;
+    gLastMX = x; gLastMY = y;
+
+    auto* cam = reinterpret_cast<SimpleCam*>(glfwGetWindowUserPointer(w));
+    cam->yaw += float(dx) * 0.15f;
+    cam->pitch -= float(dy) * 0.15f;
+    cam->pitch = std::clamp(cam->pitch, -89.0f, 89.0f);
 }
 
-// -------------------- 参考坐标轴着色器 --------------------
-static const char* kVS = R"(
-#version 450 core
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec3 aColor;
-uniform mat4 uMVP;
-out vec3 vColor;
-void main(){
-    vColor = aColor;
-    gl_Position = uMVP * vec4(aPos, 1.0);
-}
-)";
-static const char* kFS = R"(
-#version 450 core
-in vec3 vColor;
-out vec4 FragColor;
-void main(){
-    FragColor = vec4(vColor, 1.0);
-}
-)";
-
-// -------------------- HUD（stb_easy_font） --------------------
-struct stb_easy_font_vertex { float x, y, z; unsigned char c; unsigned char pad[3]; };
-
-static GLuint gHudProg = 0, gHudVAO = 0, gHudVBO = 0;
-static GLint  gHudLocMVP = -1;
-
-static const char* kHudVS = R"(
-#version 450 core
-layout(location=0) in vec2 aPos;
-uniform mat4 uMVP;
-void main(){
-    gl_Position = uMVP * vec4(aPos, 0.0, 1.0);
-}
-)";
-static const char* kHudFS = R"(
-#version 450 core
-out vec4 FragColor;
-void main(){ FragColor = vec4(1.0,1.0,1.0,1.0); }
-)";
-
-static void initHUD() {
-    gHudProg = createProgram(kHudVS, kHudFS);
-    gHudLocMVP = glGetUniformLocation(gHudProg, "uMVP");
-    glGenVertexArrays(1, &gHudVAO);
-    glGenBuffers(1, &gHudVBO);
-}
-
-static void drawText(float x, float y, const char* text, float screenW, float screenH) {
-    if (!text || !*text) return;
-
-    // stb_easy_font 输出四边形，Core Profile 无 QUADS，这里转为三角形
-    static std::vector<stb_easy_font_vertex> vtx;
-    vtx.clear();
-    vtx.reserve(4096);
-
-    char buffer[4096];
-    int quads = stb_easy_font_print(x, y, (char*)text, nullptr, buffer, sizeof(buffer));
-    auto* q = reinterpret_cast<stb_easy_font_vertex*>(buffer);
-
-    for (int i = 0; i < quads; ++i) {
-        stb_easy_font_vertex v0 = q[i * 4 + 0];
-        stb_easy_font_vertex v1 = q[i * 4 + 1];
-        stb_easy_font_vertex v2 = q[i * 4 + 2];
-        stb_easy_font_vertex v3 = q[i * 4 + 3];
-        vtx.push_back(v0); vtx.push_back(v1); vtx.push_back(v2);
-        vtx.push_back(v0); vtx.push_back(v2); vtx.push_back(v3);
-    }
-    int vertCount = (int)vtx.size();
-
-    glm::mat4 P = glm::ortho(0.0f, screenW, screenH, 0.0f, -1.0f, 1.0f);
-
-    glUseProgram(gHudProg);
-    glUniformMatrix4fv(gHudLocMVP, 1, GL_FALSE, &P[0][0]);
-
-    glBindVertexArray(gHudVAO);
-    glBindBuffer(GL_ARRAY_BUFFER, gHudVBO);
-    glBufferData(GL_ARRAY_BUFFER, vertCount * sizeof(stb_easy_font_vertex), vtx.data(), GL_DYNAMIC_DRAW);
-
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(stb_easy_font_vertex), (void*)0);
-
-    glDisable(GL_DEPTH_TEST);
-    glDrawArrays(GL_TRIANGLES, 0, vertCount);
-    glEnable(GL_DEPTH_TEST);
-
-    glBindVertexArray(0);
-    glUseProgram(0);
-}
-
-// -------------------- 坐标轴 & 地形 Mesh 资源 --------------------
-static float kAxis[] = {
-    // pos                 // color
-     0.f, 0.f, 0.f,       1.f, 0.f, 0.f,
-     1.f, 0.f, 0.f,       1.f, 0.f, 0.f,
-
-     0.f, 0.f, 0.f,       0.f, 1.f, 0.f,
-     0.f, 1.f, 0.f,       0.f, 1.f, 0.f,
-
-     0.f, 0.f, 0.f,       0.f, 0.f, 1.f,
-     0.f, 0.f, 1.f,       0.f, 0.f, 1.f,
-};
-
-static GLuint gAxisVAO = 0, gAxisVBO = 0, gProg = 0, gLocMVP = -1;
-
-static GLuint gTerrainVAO = 0, gTerrainVBO = 0;
-static GLsizei gTerrainVertexCount = 0;
-static std::size_t gTerrainFaceCount = 0;
-
-// 异步生成网格的状态
-static std::thread gMeshThread;
-static std::atomic<bool> gMeshDone{ false };
-static std::atomic<bool> gMeshFailed{ false };
-static bool gMeshReady = false;
-static std::string gMeshErr;
-static std::vector<float> gStagingMesh; // 后台线程产出
-
-static void initAxis() {
-    glGenVertexArrays(1, &gAxisVAO);
-    glGenBuffers(1, &gAxisVBO);
-    glBindVertexArray(gAxisVAO);
-    glBindBuffer(GL_ARRAY_BUFFER, gAxisVBO);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(kAxis), kAxis, GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)(sizeof(float) * 3));
-    glBindVertexArray(0);
-
-    gProg = createProgram(kVS, kFS);
-    gLocMVP = glGetUniformLocation(gProg, "uMVP");
-}
-
-// 启动后台网格生成
-static void startIsoTerrainJob() {
-    gMeshDone = false; gMeshFailed = false; gMeshReady = false; gMeshErr.clear();
-    if (gMeshThread.joinable()) gMeshThread.join();
-
-    gMeshThread = std::thread([]() {
-        try {
-            IsoParams P;
-            // 先用较小分辨率，确认不卡后可以逐步调大
-            P.nx = 80; P.ny = 48; P.nz = 80;
-            P.cell = 0.6f;
-            P.baseHeight = 16.0f;
-            P.mountainAmp = 12.0f;
-            P.cavesAmp = 0.70f;
-            P.terraces = 0.35f;
-
-            IsoMesh mesh = buildIsoSurfaceFast(P);
-            gTerrainFaceCount = mesh.faceCount;
-
-            gStagingMesh.swap(mesh.vertexData);
-            gTerrainVertexCount = static_cast<GLsizei>(mesh.vertexCount);
-        }
-        catch (const std::exception& e) {
-            gMeshFailed = true;
-            gMeshErr = e.what();
-        }
-        gMeshDone = true;
-        });
-}
-
-static void initIsoTerrainAsync() {
-    glGenVertexArrays(1, &gTerrainVAO);
-    glGenBuffers(1, &gTerrainVBO);
-    gTerrainVertexCount = 0;
-    gMeshReady = false;
-    startIsoTerrainJob();
-}
-
-// -------------------- 回调与输入 --------------------
-static void framebuffer_size_callback(GLFWwindow*, int w, int h) {
-    gWinWidth = w; gWinHeight = h;
-    glViewport(0, 0, w, h);
-}
-static void mouse_button_callback(GLFWwindow* win, int button, int action, int /*mods*/) {
+static void mouseBtnCB(GLFWwindow* w, int button, int action, int mods) {
+    (void)mods;
     if (button == GLFW_MOUSE_BUTTON_RIGHT) {
-        if (action == GLFW_PRESS) {
-            gRMB = true;
-            glfwGetCursorPos(win, &gLastX, &gLastY);
-            glfwSetInputMode(win, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-        }
-        else if (action == GLFW_RELEASE) {
-            gRMB = false;
-            glfwSetInputMode(win, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-        }
+        gRMB = (action == GLFW_PRESS);
+        glfwSetInputMode(w, GLFW_CURSOR, gRMB ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+        glfwGetCursorPos(w, &gLastMX, &gLastMY);
     }
 }
-static void cursor_pos_callback(GLFWwindow* win, double x, double y) {
-    (void)win;
-    if (!gRMB) { gLastX = x; gLastY = y; return; }
-    double dx = x - gLastX;
-    double dy = y - gLastY;
-    gLastX = x; gLastY = y;
 
-    gCam.yaw += static_cast<float>(dx) * gCam.mouseSens;
-    gCam.pitch -= static_cast<float>(dy) * gCam.mouseSens;
-    gCam.pitch = glm::clamp(gCam.pitch, -89.0f, 89.0f);
+// ------------------------ pipeline state ------------------------
+enum class FieldMode { MultiLayer = 1, Tunnel = 2 };
+
+static std::unique_ptr<IDensityField> makeField(FieldMode mode) {
+    if (mode == FieldMode::MultiLayer) {
+        MultiLayerField::Params p;
+        p.baseHeight = 16.0f;
+        p.mountainAmp = 12.0f;
+        p.terraces = 0.35f;
+        p.enableCaves = true;
+        p.cavesAmp = 0.70f;
+        p.isoBias = 0.0f;
+        return std::make_unique<MultiLayerField>(p);
+    }
+    else {
+        TunnelField::Params p;
+        p.groundY = 0.0f;
+        p.tunnelY = 6.0f;
+        p.tunnelRadius = 1.8f;
+        p.tunnelHalfLen = 55.0f;
+        p.enableTunnelX = true;
+        p.enableTunnelZ = false; // 需要十字隧道就开
+        p.isoBias = 0.0f;
+        return std::make_unique<TunnelField>(p);
+    }
 }
-static void processCameraInput(GLFWwindow* win, float dt) {
-    float speed = gCam.moveSpeed;
-    if (glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) speed *= 2.0f;
 
-    glm::vec3 front = gCam.getFront();
-    glm::vec3 right = glm::normalize(glm::cross(front, glm::vec3(0, 1, 0)));
+static bool buildPipeline(
+    FieldMode mode,
+    ScalarGrid3D& outGrid,
+    IsoMesh& outMesh,
+    MeshGPU& outGPU,
+    float& outMinY,
+    float& outMaxY
+) {
+    GridLogger slog;
+    MeshingLogger mlog;
+    std::string err;
 
-    if (glfwGetKey(win, GLFW_KEY_W) == GLFW_PRESS) gCam.position += front * speed * dt;
-    if (glfwGetKey(win, GLFW_KEY_S) == GLFW_PRESS) gCam.position -= front * speed * dt;
-    if (glfwGetKey(win, GLFW_KEY_A) == GLFW_PRESS) gCam.position -= right * speed * dt;
-    if (glfwGetKey(win, GLFW_KEY_D) == GLFW_PRESS) gCam.position += right * speed * dt;
-    if (glfwGetKey(win, GLFW_KEY_SPACE) == GLFW_PRESS) gCam.position.y += speed * dt;
-    if (glfwGetKey(win, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS) gCam.position.y -= speed * dt;
+    auto field = makeField(mode);
+
+    // GridSpec：你后续做 chunk 时，这里会变成每个 chunk 的 spec
+    GridSpec spec;
+    spec.nx = 80;
+    spec.ny = 48;
+    spec.nz = 80;
+    spec.cell = 0.6f;
+    spec.origin = glm::vec3(-0.5f * spec.nx * spec.cell, 0.0f, -0.5f * spec.nz * spec.cell);
+
+    // Sampling
+    SampleOptions sopt;
+    sopt.useCache = true; // 建议默认开启，复现实验/重复 meshing 很有用
+    sopt.writeCache = true;
+    sopt.cachePath = (mode == FieldMode::MultiLayer) ? "cache_S_multilayer.bin" : "cache_S_tunnel.bin";
+    sopt.logEnabled = true;
+    sopt.logFieldDescribe = true;
+    sopt.logGridSamples = true;
+
+    if (!sampleFieldToGrid3D(*field, spec, outGrid, sopt, &slog, &err)) {
+        std::fprintf(stderr, "Sampling failed: %s\n", err.c_str());
+        return false;
+    }
+
+    // Meshing
+    SurfaceNetsOptions mopt;
+    mopt.iso = 0.0f;
+    mopt.logEnabled = true;
+    mopt.logInput = true;
+    mopt.logOutput = true;
+
+    if (!SurfaceNetsMesher::build(outGrid, outMesh, mopt, &mlog, &err)) {
+        std::fprintf(stderr, "Meshing failed: %s\n", err.c_str());
+        return false;
+    }
+
+    // Compute mesh y range for shader
+    MeshStats mst = computeMeshStats(outMesh);
+    outMinY = mst.minY;
+    outMaxY = mst.maxY;
+
+    // Upload to GPU
+    if (!outGPU.upload(outMesh, &err)) {
+        std::fprintf(stderr, "GPU upload failed: %s\n", err.c_str());
+        return false;
+    }
+
+    std::printf("[Pipeline] OK. Field=%s\n", field->describe().c_str());
+    return true;
 }
 
-// -------------------- 入口 --------------------
+// ------------------------ main ------------------------
 int main() {
     if (!glfwInit()) return -1;
-
-    // 4.5 Core Profile
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-#if defined(__APPLE__)
-    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
-#endif
 
-    GLFWwindow* window = glfwCreateWindow(gWinWidth, gWinHeight, "Terrain Engine - Isosurface (Async)", nullptr, nullptr);
-    if (!window) { glfwTerminate(); return -1; }
-    glfwMakeContextCurrent(window);
+    int winW = 1280, winH = 720;
+    GLFWwindow* w = glfwCreateWindow(winW, winH, "TerrainEngine (Field->Grid->Meshing->Render)", nullptr, nullptr);
+    if (!w) { glfwTerminate(); return -1; }
+    glfwMakeContextCurrent(w);
     glfwSwapInterval(1);
 
-    // GLAD（vcpkg 版）
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
-        fprintf(stderr, "Failed to initialize GLAD via glfwGetProcAddress\n");
-        glfwDestroyWindow(window);
+        std::fprintf(stderr, "Failed to init GLAD\n");
+        glfwDestroyWindow(w);
         glfwTerminate();
         return -1;
     }
 
-    glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
-    glfwSetMouseButtonCallback(window, mouse_button_callback);
-    glfwSetCursorPosCallback(window, cursor_pos_callback);
-
-    glViewport(0, 0, gWinWidth, gWinHeight);
     glEnable(GL_DEPTH_TEST);
 
-    // 资源
-    initAxis();
-    initHUD();
-    initIsoTerrainAsync();
+    SimpleCam cam;
+    glfwSetWindowUserPointer(w, &cam);
+    glfwSetCursorPosCallback(w, cursorPosCB);
+    glfwSetMouseButtonCallback(w, mouseBtnCB);
 
-    gLastTime = glfwGetTime();
+    TerrainRenderer renderer;
+    std::string err;
+    if (!renderer.init(&err)) {
+        std::fprintf(stderr, "Renderer init failed: %s\n", err.c_str());
+        glfwDestroyWindow(w);
+        glfwTerminate();
+        return -1;
+    }
 
-    while (!glfwWindowShouldClose(window)) {
-        if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
-            glfwSetWindowShouldClose(window, GLFW_TRUE);
+    ScalarGrid3D grid;
+    IsoMesh mesh;
+    MeshGPU gpu;
+    float minY = 0.0f, maxY = 1.0f;
 
-        double now = glfwGetTime();
-        gDeltaTime = static_cast<float>(now - gLastTime);
-        gLastTime = now;
+    FieldMode mode = FieldMode::MultiLayer;
+    if (!buildPipeline(mode, grid, mesh, gpu, minY, maxY)) {
+        // still run to let you see window; but mesh may be empty
+    }
 
+    double last = glfwGetTime();
+    bool prev1 = false, prev2 = false;
+
+    while (!glfwWindowShouldClose(w)) {
         glfwPollEvents();
-        processCameraInput(window, gDeltaTime);
 
-        // 检查后台任务是否完成，完成则一次性上传 VBO（非阻塞）
-        if (!gMeshReady && gMeshDone.load()) {
-            if (gMeshFailed) {
-                fprintf(stderr, "Meshing failed: %s\n", gMeshErr.c_str());
-                gMeshReady = false; // 失败保持未就绪
-            }
-            else if (!gStagingMesh.empty() && gTerrainVAO && gTerrainVBO) {
-                glBindVertexArray(gTerrainVAO);
-                glBindBuffer(GL_ARRAY_BUFFER, gTerrainVBO);
-                glBufferData(GL_ARRAY_BUFFER,
-                    gStagingMesh.size() * sizeof(float),
-                    gStagingMesh.data(), GL_STATIC_DRAW);
+        if (glfwGetKey(w, GLFW_KEY_ESCAPE) == GLFW_PRESS)
+            glfwSetWindowShouldClose(w, GLFW_TRUE);
 
-                glEnableVertexAttribArray(0); // position
-                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)0);
-                glEnableVertexAttribArray(1); // color
-                glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(float) * 6, (void*)(sizeof(float) * 3));
-
-                glBindVertexArray(0);
-                glBindBuffer(GL_ARRAY_BUFFER, 0);
-                gMeshReady = true;
-                gStagingMesh.clear();
-                gStagingMesh.shrink_to_fit();
-            }
+        // Switch field + rebuild
+        bool k1 = glfwGetKey(w, GLFW_KEY_1) == GLFW_PRESS;
+        bool k2 = glfwGetKey(w, GLFW_KEY_2) == GLFW_PRESS;
+        if (k1 && !prev1) {
+            mode = FieldMode::MultiLayer;
+            gpu.destroy();
+            buildPipeline(mode, grid, mesh, gpu, minY, maxY);
         }
+        if (k2 && !prev2) {
+            mode = FieldMode::Tunnel;
+            gpu.destroy();
+            buildPipeline(mode, grid, mesh, gpu, minY, maxY);
+        }
+        prev1 = k1; prev2 = k2;
 
+        // Camera move
+        double now = glfwGetTime();
+        float dt = float(now - last);
+        last = now;
+        dt = std::clamp(dt, 0.0f, 0.033f);
+
+        float spd = (glfwGetKey(w, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) ? 18.0f : 9.0f;
+        glm::vec3 f = cam.forward();
+        glm::vec3 r = cam.right();
+        glm::vec3 up(0, 1, 0);
+
+        if (glfwGetKey(w, GLFW_KEY_W) == GLFW_PRESS) cam.pos += f * spd * dt;
+        if (glfwGetKey(w, GLFW_KEY_S) == GLFW_PRESS) cam.pos -= f * spd * dt;
+        if (glfwGetKey(w, GLFW_KEY_A) == GLFW_PRESS) cam.pos -= r * spd * dt;
+        if (glfwGetKey(w, GLFW_KEY_D) == GLFW_PRESS) cam.pos += r * spd * dt;
+        if (glfwGetKey(w, GLFW_KEY_Q) == GLFW_PRESS) cam.pos -= up * spd * dt;
+        if (glfwGetKey(w, GLFW_KEY_E) == GLFW_PRESS) cam.pos += up * spd * dt;
+
+        // Render
+        glfwGetFramebufferSize(w, &winW, &winH);
+        glViewport(0, 0, winW, winH);
         glClearColor(0.08f, 0.10f, 0.12f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-        glm::mat4 M = glm::mat4(1.0f);
-        glm::mat4 V = gCam.getView();
-        float aspect = (gWinWidth > 0 && gWinHeight > 0)
-            ? float(gWinWidth) / float(gWinHeight) : 16.f / 9.f;
-        glm::mat4 P = gCam.getProj(aspect);
+        float aspect = (winW > 0 && winH > 0) ? float(winW) / float(winH) : (16.f / 9.f);
+        glm::mat4 V = cam.view();
+        glm::mat4 P = cam.proj(aspect);
+        glm::mat4 M(1.0f);
         glm::mat4 MVP = P * V * M;
 
-        glUseProgram(gProg);
-        glUniformMatrix4fv(gLocMVP, 1, GL_FALSE, &MVP[0][0]);
+        renderer.drawMesh(gpu, MVP, M, minY, maxY);
 
-        if (gMeshReady && gTerrainVAO && gTerrainVertexCount > 0) {
-            glBindVertexArray(gTerrainVAO);
-            glDrawArrays(GL_TRIANGLES, 0, gTerrainVertexCount);
-            glBindVertexArray(0);
-        }
-
-        glBindVertexArray(gAxisVAO);
-        glDrawArrays(GL_LINES, 0, 6);
-        glBindVertexArray(0);
-
-        char line1[160], line2[160], line3[256];
-        float fps = (gDeltaTime > 0.0f) ? (1.0f / gDeltaTime) : 0.0f;
-        std::snprintf(line1, sizeof(line1), "FPS: %.1f   dt: %.3f ms", fps, gDeltaTime * 1000.0f);
-        std::snprintf(line2, sizeof(line2), "Cam Pos: (%.2f, %.2f, %.2f)  Yaw: %.1f  Pitch: %.1f",
-            gCam.position.x, gCam.position.y, gCam.position.z, gCam.yaw, gCam.pitch);
-        if (!gMeshReady) {
-            std::snprintf(line3, sizeof(line3), "Meshing... (non-blocking)%s",
-                gMeshFailed ? " [FAILED]" : "");
-        }
-        else {
-            std::snprintf(line3, sizeof(line3), "IsoSurface: %zu faces  %zu verts",
-                gTerrainFaceCount, static_cast<std::size_t>(gTerrainVertexCount));
-        }
-
-        drawText(10.0f, 10.0f, line1, (float)gWinWidth, (float)gWinHeight);
-        drawText(10.0f, 28.0f, line2, (float)gWinWidth, (float)gWinHeight);
-        drawText(10.0f, 46.0f, line3, (float)gWinWidth, (float)gWinHeight);
-
-        glfwSwapBuffers(window);
+        glfwSwapBuffers(w);
     }
 
-    // 资源清理
-    if (gMeshThread.joinable()) gMeshThread.join();
+    gpu.destroy();
+    renderer.shutdown();
 
-    glDeleteVertexArrays(1, &gTerrainVAO);
-    glDeleteBuffers(1, &gTerrainVBO);
-
-    glDeleteProgram(gProg);
-    glDeleteVertexArrays(1, &gAxisVAO);
-    glDeleteBuffers(1, &gAxisVBO);
-
-    glDeleteProgram(gHudProg);
-    glDeleteBuffers(1, &gHudVBO);
-    glDeleteVertexArrays(1, &gHudVAO);
-
-    glfwDestroyWindow(window);
+    glfwDestroyWindow(w);
     glfwTerminate();
     return 0;
 }
